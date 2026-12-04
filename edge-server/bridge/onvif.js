@@ -83,27 +83,45 @@ export function parseProbeMatches(xml) {
   return addrs;
 }
 
-/** WS-Discovery: UDP multicast. Может не работать в Docker Desktop (Windows/Mac). */
-export function wsDiscover(timeoutMs = 3000) {
-  return new Promise(resolve => {
-    const found = new Set();
-    let sock;
-    try { sock = dgram.createSocket({ type: 'udp4', reuseAddr: true }); }
-    catch { return resolve([]); }
+const VIRTUAL_IFACE = /vethernet|wsl|hyper-v|virtualbox|vmware|vmnet|docker|tailscale|zerotier|tap-|tun|loopback|bluetooth|npcap/i;
 
-    const uuid = `urn:uuid:${randomBytes(16).toString('hex')}`;
-    const probe = `<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>${uuid}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`;
+/** Адреса своих сетевых карт в частных сетях; виртуальные (WSL, Hyper-V, VPN) — в конце. */
+export function localAddresses(ifaces = networkInterfaces()) {
+  const real = [], virt = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const i of list || []) {
+      if (i.family !== 'IPv4' || i.internal || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(i.address)) continue;
+      (VIRTUAL_IFACE.test(name) ? virt : real).push(i.address);
+    }
+  }
+  return [...real, ...virt];
+}
 
+/**
+ * WS-Discovery: UDP multicast. Может не работать в Docker Desktop (Windows/Mac).
+ * Запрос уходит с каждой сетевой карты отдельно: на компьютере с Wi-Fi, кабелем и виртуальными
+ * адаптерами Windows сам выбирает одну карту, и это может быть не та, где стоят камеры.
+ */
+export function wsDiscover(timeoutMs = 3000, addresses = localAddresses()) {
+  const uuid = `urn:uuid:${randomBytes(16).toString('hex')}`;
+  const probe = Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>${uuid}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`);
+  const found = new Set();
+  const one = addr => new Promise(resolve => {
+    let sock, done = false;
+    const end = () => { if (done) return; done = true; try { sock.close(); } catch {} resolve(); };
+    try { sock = dgram.createSocket({ type: 'udp4', reuseAddr: true }); } catch { return resolve(); }
     sock.on('message', msg => parseProbeMatches(msg.toString()).forEach(a => found.add(a)));
-    sock.on('error', () => { try { sock.close(); } catch {} resolve([...found]); });
-    sock.bind(() => {
-      try { sock.setBroadcast(true); sock.setMulticastTTL(4); } catch {}
-      const buf = Buffer.from(probe);
-      sock.send(buf, 3702, '239.255.255.250');
-      setTimeout(() => sock.send(buf, 3702, '239.255.255.250'), 400); // второй заход: UDP теряется
-      setTimeout(() => { try { sock.close(); } catch {} resolve([...found]); }, timeoutMs);
-    });
+    sock.on('error', end);
+    const go = () => {
+      try { sock.setBroadcast(true); sock.setMulticastTTL(4); if (addr) sock.setMulticastInterface(addr); } catch {}
+      const send = () => { try { sock.send(probe, 3702, '239.255.255.250', () => {}); } catch {} };
+      send();
+      setTimeout(send, 400); // второй заход: UDP теряется
+      setTimeout(end, timeoutMs);
+    };
+    try { addr ? sock.bind(0, addr, go) : sock.bind(go); } catch { end(); }
   });
+  return Promise.all([null, ...addresses.slice(0, 6)].map(one)).then(() => [...found]);
 }
 
 /** Жив ли ONVIF на этом адресе: GetSystemDateAndTime не требует авторизации */
@@ -258,16 +276,13 @@ export function normalizeSubnet(input) {
   return octets.join('.');
 }
 
-/** Подсети собственных интерфейсов — там, где бридж реально стоит. */
-export function localSubnets() {
+/** Подсети собственных интерфейсов — там, где бридж реально стоит. Настоящие сетевые карты идут первыми. */
+export function localSubnets(ifaces = networkInterfaces()) {
   const out = [];
-  for (const list of Object.values(networkInterfaces())) {
-    for (const i of list || []) {
-      if (i.family !== 'IPv4' || i.internal) continue;
-      const sub = normalizeSubnet(i.address);
-      // 172.17/172.18 — внутренние сети докера, камер там не бывает
-      if (sub && !sub.startsWith('172.17.') && !sub.startsWith('172.18.') && !out.includes(sub)) out.push(sub);
-    }
+  for (const address of localAddresses(ifaces)) {
+    const sub = normalizeSubnet(address);
+    // 172.17/172.18 — внутренние сети докера, камер там не бывает
+    if (sub && !sub.startsWith('172.17.') && !sub.startsWith('172.18.') && !out.includes(sub)) out.push(sub);
   }
   return out;
 }
