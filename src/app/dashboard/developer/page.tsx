@@ -14,6 +14,7 @@ import {
 import toast from 'react-hot-toast';
 import { formatDate, formatTimeAgo } from '@/lib/utils';
 import ClientsPanel from '@/components/dev/ClientsPanel';
+import { CAMERA_COLUMNS } from '@/lib/camera-columns';
 
 const ROLE_LABEL: Record<string, string> = {
   security: 'Охранник',
@@ -46,7 +47,7 @@ export default function DevPage() {
       sb.from('malls').select('*').order('created_at', { ascending: false }),
       sb.from('profiles').select('*').order('created_at', { ascending: false }),
       sb.from('events').select('*').order('created_at', { ascending: false }).limit(200),
-      sb.from('cameras').select('*'),
+      sb.from('cameras').select(CAMERA_COLUMNS),
       sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(300),
     ]);
     setMalls(m.data || []);

@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import sharp from 'sharp';
 import { spawn } from 'child_process';
 import net from 'net';
 import dns from 'dns';
@@ -1295,6 +1296,19 @@ async function sendZoneAlert(cam, za, jpegBuffer) {
   else log(`  ✅ Зонная тревога записана: ${za.type} (облако не вызывалось, $0)`);
 }
 
+const CAMERA_COLUMNS = 'id,mall_id,zone_id,name,ip_address,port,username,password,rtsp_path,status,floor,is_active,last_frame_at,created_at,zone_name,ai_enabled,ai_interval_sec,last_ai_check_at,position_x,position_y,updated_at,enabled_scenarios,face_check';
+
+/** Кадр для панели: уменьшенный, чтобы 40 камер не гоняли через базу полные кадры по полмегабайта. */
+async function previewFrame(jpeg) {
+  try {
+    return await sharp(jpeg).resize({ width: 960, withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+  } catch {
+    return jpeg;
+  }
+}
+
+const shortError = m => String(m ?? '').slice(0, 500);
+
 async function processCamera(cam) {
   const url = cameraUrl(cam);
   let jpegBuffer;
@@ -1329,7 +1343,7 @@ async function processCamera(cam) {
     }
   }
 
-  const base64 = jpegBuffer.toString('base64');
+  const base64 = (await previewFrame(jpegBuffer)).toString('base64');
   const { error: camUpdErr } = await sb.from('cameras').update({
     last_frame_base64: base64,
     last_frame_at: new Date().toISOString(),
@@ -1923,7 +1937,7 @@ async function sendHeartbeat() {
       zones: zoneEngine ? zoneEngine.rules.length : 0,
       counting: [...counting.values()].map(c => ({ name: c.name, count: c.count, overlay: c.overlay, frames: c.stream.frames, dropped: c.stream.dropped, events: c.events })),
       watched: watched.size,
-      last_error: runtime.lastError,
+      last_error: shortError(runtime.lastError) || null,
     });
     applyBridgePayload(payload);
     accessGate.onHeartbeat(payload);
@@ -1958,10 +1972,11 @@ async function loopOnce() {
   }
   await loadSettings();
   if (commandRunner) commandRunner.tick().catch(e => log(`команды: ${e.message}`));
-  let q = sb.from('cameras').select('*').eq('is_active', true);
+  // без last_frame_base64: при 40+ камерах кадры весят десятки мегабайт, и запрос каждые 30 секунд падал
+  let q = sb.from('cameras').select(CAMERA_COLUMNS).eq('is_active', true);
   if (mallId) q = q.eq('mall_id', mallId);
   const { data: cams, error } = await q;
-  if (error) { runtime.lastError = error.message; log(`DB error: ${error.message}`); return; }
+  if (error) { runtime.lastError = shortError(error.message); log(`DB error: ${shortError(error.message)}`); return; }
   const allowedCams = bridgeToken ? accessGate.limitCameras(cams || []) : (cams || []);
   if (cams && allowedCams.length < cams.length && runtime.camLimitLogged !== allowedCams.length) {
     log(`Лимит доступа: обрабатываю ${allowedCams.length} камер из ${cams.length}`);
@@ -1981,7 +1996,7 @@ const loop = singleFlight(loopOnce, {
     runtime.skippedCycles = (runtime.skippedCycles || 0) + 1;
     if (n === 1) log('⏳ предыдущий проход ещё идёт — новый запуск пропущен');
   },
-  onError: (e) => { runtime.lastError = e.message; log(`Ошибка прохода: ${e.message}`); },
+  onError: (e) => { runtime.lastError = shortError(e.message); log(`Ошибка прохода: ${shortError(e.message)}`); },
 });
 
 function printBanner() {
