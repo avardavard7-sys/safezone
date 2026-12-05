@@ -31,6 +31,12 @@ export function wsSecurityHeader(user, pass, nonceB64 = null, created = null) {
   return `<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>${esc(user)}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonce.toString('base64')}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${ts}</Created></UsernameToken></Security></s:Header>`;
 }
 
+// адрес из ответа ONVIF приходит экранированным для XML: &amp; вместо &
+export function unescapeXml(s) {
+  if (s == null) return s;
+  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -83,27 +89,45 @@ export function parseProbeMatches(xml) {
   return addrs;
 }
 
-/** WS-Discovery: UDP multicast. Может не работать в Docker Desktop (Windows/Mac). */
-export function wsDiscover(timeoutMs = 3000) {
-  return new Promise(resolve => {
-    const found = new Set();
-    let sock;
-    try { sock = dgram.createSocket({ type: 'udp4', reuseAddr: true }); }
-    catch { return resolve([]); }
+const VIRTUAL_IFACE = /vethernet|wsl|hyper-v|virtualbox|vmware|vmnet|docker|tailscale|zerotier|tap-|tun|loopback|bluetooth|npcap/i;
 
-    const uuid = `urn:uuid:${randomBytes(16).toString('hex')}`;
-    const probe = `<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>${uuid}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`;
+/** Адреса своих сетевых карт в частных сетях; виртуальные (WSL, Hyper-V, VPN) — в конце. */
+export function localAddresses(ifaces = networkInterfaces()) {
+  const real = [], virt = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const i of list || []) {
+      if (i.family !== 'IPv4' || i.internal || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(i.address)) continue;
+      (VIRTUAL_IFACE.test(name) ? virt : real).push(i.address);
+    }
+  }
+  return [...real, ...virt];
+}
 
+/**
+ * WS-Discovery: UDP multicast. Может не работать в Docker Desktop (Windows/Mac).
+ * Запрос уходит с каждой сетевой карты отдельно: на компьютере с Wi-Fi, кабелем и виртуальными
+ * адаптерами Windows сам выбирает одну карту, и это может быть не та, где стоят камеры.
+ */
+export function wsDiscover(timeoutMs = 3000, addresses = localAddresses()) {
+  const uuid = `urn:uuid:${randomBytes(16).toString('hex')}`;
+  const probe = Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>${uuid}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`);
+  const found = new Set();
+  const one = addr => new Promise(resolve => {
+    let sock, done = false;
+    const end = () => { if (done) return; done = true; try { sock.close(); } catch {} resolve(); };
+    try { sock = dgram.createSocket({ type: 'udp4', reuseAddr: true }); } catch { return resolve(); }
     sock.on('message', msg => parseProbeMatches(msg.toString()).forEach(a => found.add(a)));
-    sock.on('error', () => { try { sock.close(); } catch {} resolve([...found]); });
-    sock.bind(() => {
-      try { sock.setBroadcast(true); sock.setMulticastTTL(4); } catch {}
-      const buf = Buffer.from(probe);
-      sock.send(buf, 3702, '239.255.255.250');
-      setTimeout(() => sock.send(buf, 3702, '239.255.255.250'), 400); // второй заход: UDP теряется
-      setTimeout(() => { try { sock.close(); } catch {} resolve([...found]); }, timeoutMs);
-    });
+    sock.on('error', end);
+    const go = () => {
+      try { sock.setBroadcast(true); sock.setMulticastTTL(4); if (addr) sock.setMulticastInterface(addr); } catch {}
+      const send = () => { try { sock.send(probe, 3702, '239.255.255.250', () => {}); } catch {} };
+      send();
+      setTimeout(send, 400); // второй заход: UDP теряется
+      setTimeout(end, timeoutMs);
+    };
+    try { addr ? sock.bind(0, addr, go) : sock.bind(go); } catch { end(); }
   });
+  return Promise.all([null, ...addresses.slice(0, 6)].map(one)).then(() => [...found]);
 }
 
 /** Жив ли ONVIF на этом адресе: GetSystemDateAndTime не требует авторизации */
@@ -145,9 +169,37 @@ export async function sweepSubnet(subnetPrefix, { ports = ONVIF_PORTS, paths = S
 
 // ──────────────── Данные камеры и RTSP-адрес ────────────────
 
+// Часы регистратора. Вход по ONVIF подписан временем, и регистратор отклоняет подпись, если его часы
+// расходятся с компьютером: верный пароль выглядит как неверный. Поэтому подписываем временем регистратора
+const clocks = new Map();
+
+export function parseDeviceUtc(xml) {
+  const blk = /<(?:[A-Za-z0-9_.-]+:)?UTCDateTime\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?UTCDateTime>/.exec(xml || '')?.[0];
+  if (!blk) return null;
+  const n = t => Number(pickTag(blk, t));
+  const ms = Date.UTC(n('Year'), n('Month') - 1, n('Day'), n('Hour'), n('Minute'), n('Second'));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+async function signedHeader(serviceUrl, user, pass) {
+  let c = clocks.get(serviceUrl);
+  if (!c || Date.now() - c.at > 10 * 60000) {
+    let offset = 0;
+    try {
+      const t0 = Date.now();
+      const r = await soapCall(serviceUrl, '<tds:GetSystemDateAndTime/>', null, 3000);
+      const dev = parseDeviceUtc(r.text);
+      if (dev) offset = dev - Math.round((t0 + Date.now()) / 2);
+    } catch {}
+    c = { offset, at: Date.now() };
+    clocks.set(serviceUrl, c);
+  }
+  return wsSecurityHeader(user, pass, null, new Date(Date.now() + c.offset).toISOString().replace(/\.\d+Z$/, 'Z'));
+}
+
 /** Информация об устройстве (нужны логин/пароль) */
 export async function getDeviceInfo(serviceUrl, user, pass) {
-  const r = await soapCall(serviceUrl, '<tds:GetDeviceInformation/>', wsSecurityHeader(user, pass));
+  const r = await soapCall(serviceUrl, '<tds:GetDeviceInformation/>', await signedHeader(serviceUrl, user, pass));
   if (/NotAuthorized|Sender not Authorized|authentication/i.test(r.text)) throw new Error('неверный логин или пароль');
   return {
     manufacturer: pickTag(r.text, 'Manufacturer'),
@@ -160,7 +212,7 @@ export async function getDeviceInfo(serviceUrl, user, pass) {
 /** Адрес медиа-сервиса (может отличаться от device_service) */
 export async function getMediaServiceUrl(serviceUrl, user, pass) {
   try {
-    const r = await soapCall(serviceUrl, '<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>', wsSecurityHeader(user, pass));
+    const r = await soapCall(serviceUrl, '<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>', await signedHeader(serviceUrl, user, pass));
     const media = /<(?:[A-Za-z0-9_.-]+:)?Media\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?Media>/.exec(r.text);
     const xaddr = media && pickTag(media[0], 'XAddr');
     if (xaddr) return xaddr;
@@ -174,7 +226,7 @@ export async function getMediaServiceUrl(serviceUrl, user, pass) {
  */
 export async function getStreamProfiles(serviceUrl, user, pass) {
   const mediaUrl = await getMediaServiceUrl(serviceUrl, user, pass);
-  const pr = await soapCall(mediaUrl, '<trt:GetProfiles/>', wsSecurityHeader(user, pass));
+  const pr = await soapCall(mediaUrl, '<trt:GetProfiles/>', await signedHeader(serviceUrl, user, pass));
   if (/NotAuthorized|Sender not Authorized/i.test(pr.text)) throw new Error('неверный логин или пароль');
 
   const tokens = pickProfileTokens(pr.text);
@@ -190,21 +242,21 @@ export async function getStreamProfiles(serviceUrl, user, pass) {
     try {
       const sr = await soapCall(mediaUrl,
         `<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetStreamUri>`,
-        wsSecurityHeader(user, pass));
-      rtsp = pickTag(sr.text, 'Uri');
+        await signedHeader(serviceUrl, user, pass));
+      rtsp = unescapeXml(pickTag(sr.text, 'Uri'));
     } catch {}
     try {
       const nr = await soapCall(mediaUrl,
         `<trt:GetSnapshotUri><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetSnapshotUri>`,
-        wsSecurityHeader(user, pass));
-      snapshot = pickTag(nr.text, 'Uri');
+        await signedHeader(serviceUrl, user, pass));
+      snapshot = unescapeXml(pickTag(nr.text, 'Uri'));
     } catch {}
 
     out.push({
       token,
       name: pickTag(blk, 'Name') || token,
       resolution: w && h ? `${w}x${h}` : null,
-      encoding: pickTag(blk, 'Encoding'),
+      encoding: pickTag(/<(?:[A-Za-z0-9_.-]+:)?VideoEncoderConfiguration\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?VideoEncoderConfiguration>/.exec(blk)?.[0] || blk, 'Encoding'),
       rtsp,
       snapshot,
     });
@@ -258,16 +310,13 @@ export function normalizeSubnet(input) {
   return octets.join('.');
 }
 
-/** Подсети собственных интерфейсов — там, где бридж реально стоит. */
-export function localSubnets() {
+/** Подсети собственных интерфейсов — там, где бридж реально стоит. Настоящие сетевые карты идут первыми. */
+export function localSubnets(ifaces = networkInterfaces()) {
   const out = [];
-  for (const list of Object.values(networkInterfaces())) {
-    for (const i of list || []) {
-      if (i.family !== 'IPv4' || i.internal) continue;
-      const sub = normalizeSubnet(i.address);
-      // 172.17/172.18 — внутренние сети докера, камер там не бывает
-      if (sub && !sub.startsWith('172.17.') && !sub.startsWith('172.18.') && !out.includes(sub)) out.push(sub);
-    }
+  for (const address of localAddresses(ifaces)) {
+    const sub = normalizeSubnet(address);
+    // 172.17/172.18 — внутренние сети докера, камер там не бывает
+    if (sub && !sub.startsWith('172.17.') && !sub.startsWith('172.18.') && !out.includes(sub)) out.push(sub);
   }
   return out;
 }

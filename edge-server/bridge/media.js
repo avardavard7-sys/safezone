@@ -43,9 +43,12 @@ export function pathFor(cameraId) {
   return PATH_PREFIX + String(cameraId).replace(/-/g, '');
 }
 
-export function viewerToken(key, cameraId, ttlSec = 120) {
-  return signJwt(key, { sub: 'viewer', ttlSec, permissions: [{ action: 'read', path: pathFor(cameraId) }] });
+export function viewerToken(key, cameraId, ttlSec = 120, path = pathFor(cameraId)) {
+  return signJwt(key, { sub: 'viewer', ttlSec, permissions: [{ action: 'read', path }] });
 }
+
+// путь живого видео камеры H.265: второй поток или перекодировка в H.264
+const LIVE_PATH = /^cam_[0-9a-f]{32}_live$/;
 
 export function internalReadUrl(rtspBase, cameraId, secret) {
   const u = new URL(rtspBase);
@@ -100,7 +103,13 @@ export function authorize(req, { key, bridgeSecret }) {
   if (action === 'api' || action === 'metrics' || action === 'pprof') {
     return local ? { allow: true } : { allow: false, reason: 'служебный доступ только с сервера' };
   }
-  if (action === 'publish') return { allow: false, reason: 'публикация запрещена' };
+  if (action === 'publish') {
+    // публиковать может только перекодировщик бриджа на этой же машине и только в путь живого видео
+    if (local && req.protocol === 'rtsp' && req.user === 'bridge' && sameSecret(req.password, bridgeSecret) && LIVE_PATH.test(String(req.path || ''))) {
+      return { allow: true };
+    }
+    return { allow: false, reason: 'публикация запрещена' };
+  }
   if (action !== 'read') return { allow: false, reason: `действие ${action} не разрешено` };
 
   if (req.protocol === 'rtsp') {
@@ -128,7 +137,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * бридж сейчас работает, и только пока доступ клиента открыт.
  * @returns {{status:number, body:object}}
  */
-export function localLiveSession({ media, cameras = [], cameraId, access = null, ttlSec = 120, now = Date.now() }) {
+export function localLiveSession({ media, cameras = [], cameraId, access = null, live = null, ttlSec = 120, now = Date.now() }) {
   if (!media || !media.enabled || !media.whep || !media.key || !media.key.privateKey) {
     return { status: 503, body: { error: 'local_live_off' } };
   }
@@ -136,11 +145,12 @@ export function localLiveSession({ media, cameras = [], cameraId, access = null,
   if (typeof cameraId !== 'string' || !UUID.test(cameraId)) return { status: 400, body: { error: 'bad_camera_id' } };
   const cam = cameras.find(c => c && c.id === cameraId);
   if (!cam) return { status: 404, body: { error: 'not_found' } };
+  const path = live && live.has(cam.id) ? pathFor(cam.id) + '_live' : pathFor(cam.id);
   return {
     status: 200,
     body: {
-      whepUrl: `${String(media.whep).replace(/\/$/, '')}/${pathFor(cam.id)}/whep`,
-      token: viewerToken(media.key, cam.id, ttlSec),
+      whepUrl: `${String(media.whep).replace(/\/$/, '')}/${path}/whep`,
+      token: viewerToken(media.key, cam.id, ttlSec, path),
       expiresAt: now + ttlSec * 1000,
       local: true,
     },
@@ -169,7 +179,11 @@ export class MediaSync {
     return res.status === 204 ? null : res.json().catch(() => null);
   }
 
-  desired(cameras, buildUrl) {
+  /**
+   * @param live Map<cameraId, {kind:'sub'|'transcode', path}> — у камер H.265 живое видео идёт отдельным путём
+   * @param transcode (src) => команда перекодировки для видеосервера
+   */
+  desired(cameras, buildUrl, live = new Map(), transcode = null) {
     const out = new Map();
     for (const cam of cameras) {
       if (!cam?.id || !cam.ip_address) continue;
@@ -180,12 +194,26 @@ export class MediaSync {
         sourceOnDemandCloseAfter: this.closeAfter,
         rtspTransport: 'tcp',
       });
+      const l = live.get(cam.id);
+      if (!l) continue;
+      const src = buildUrl({ ...cam, rtsp_path: l.path });
+      if (l.kind === 'sub') {
+        out.set(pathFor(cam.id) + '_live', {
+          source: src, sourceOnDemand: true, sourceOnDemandStartTimeout: '10s', sourceOnDemandCloseAfter: this.closeAfter,
+          rtspTransport: 'tcp', runOnDemand: '',
+        });
+      } else if (l.kind === 'transcode' && transcode) {
+        out.set(pathFor(cam.id) + '_live', {
+          source: 'publisher', sourceOnDemand: false, runOnDemand: transcode(src), runOnDemandRestart: true,
+          runOnDemandStartTimeout: '20s', runOnDemandCloseAfter: this.closeAfter,
+        });
+      }
     }
     return out;
   }
 
-  async sync(cameras, buildUrl) {
-    const want = this.desired(cameras, buildUrl);
+  async sync(cameras, buildUrl, live = new Map(), transcode = null) {
+    const want = this.desired(cameras, buildUrl, live, transcode);
     const list = await this.#call('GET', '/v3/config/paths/list?itemsPerPage=1000');
     const have = new Map(
       (list?.items || [])
@@ -200,7 +228,7 @@ export class MediaSync {
       if (!cur) {
         await this.#call('POST', `/v3/config/paths/add/${name}`, conf);
         stats.added++;
-      } else if (cur.source !== conf.source || cur.sourceOnDemand !== true) {
+      } else if (['source', 'sourceOnDemand', 'runOnDemand'].some(k => k in conf && (cur[k] ?? '') !== conf[k])) {
         await this.#call('PATCH', `/v3/config/paths/patch/${name}`, conf);
         stats.updated++;
       }

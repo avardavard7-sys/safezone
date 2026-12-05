@@ -56,8 +56,26 @@ export function parseAuthHeader(value) {
   return { scheme, ...params };
 }
 
-export function digestResponse({ user, pass, realm, nonce, method, uri }) {
-  return md5(`${md5(`${user}:${realm}:${pass}`)}:${nonce}:${md5(`${method}:${uri}`)}`);
+export function digestResponse({ user, pass, realm, nonce, method, uri, qop = null, nc = '00000001', cnonce = '' }) {
+  const ha1 = md5(`${user}:${realm}:${pass}`), ha2 = md5(`${method}:${uri}`);
+  return qop ? md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`) : md5(`${ha1}:${nonce}:${ha2}`);
+}
+
+/**
+ * Заголовок входа на вызов регистратора. Если он предлагает и Digest, и Basic — берём Digest:
+ * у Hikvision и других Basic для RTSP по умолчанию выключен, и с ним верный пароль отклоняется.
+ */
+export function rtspAuthorization(challenge, { user, pass, method, uri }) {
+  const all = String(challenge || '').split('\n').map(parseAuthHeader);
+  const a = all.find(x => x.scheme === 'digest') || all[0] || { scheme: 'basic' };
+  if (a.scheme !== 'digest') return `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+  const qop = /(^|[\s,])auth($|[\s,])/.test(a.qop || '') ? 'auth' : null;
+  const cnonce = qop ? crypto.randomBytes(8).toString('hex') : '';
+  const response = digestResponse({ user, pass, realm: a.realm, nonce: a.nonce, method, uri, qop, cnonce });
+  return `Digest username="${user}", realm="${a.realm}", nonce="${a.nonce}", uri="${uri}", response="${response}"`
+    + (a.opaque ? `, opaque="${a.opaque}"` : '')
+    + (a.algorithm ? `, algorithm=${a.algorithm}` : '')
+    + (qop ? `, qop=auth, nc=00000001, cnonce="${cnonce}"` : '');
 }
 
 /** Одно соединение RTSP: запросы идут по нему подряд, как требует вход с подписью. */
@@ -83,7 +101,13 @@ export function rtspConnect(ip, port, timeoutMs = 2500) {
       const lines = head.split('\r\n');
       const status = Number(/^RTSP\/\d\.\d\s+(\d+)/.exec(lines[0])?.[1] || 0);
       const headers = {};
-      for (const l of lines.slice(1)) { const i = l.indexOf(':'); if (i > 0) headers[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim(); }
+      for (const l of lines.slice(1)) {
+        const i = l.indexOf(':');
+        if (i <= 0) continue;
+        const k = l.slice(0, i).trim().toLowerCase(), v = l.slice(i + 1).trim();
+        // регистратор может прислать несколько вызовов на вход (Digest и Basic отдельными строками)
+        headers[k] = k === 'www-authenticate' && headers[k] ? `${headers[k]}\n${v}` : v;
+      }
       const w = waiter; waiter = null; w.resolve({ status, headers, body });
     });
     sock.connect(port, ip, () => resolve({
@@ -120,12 +144,9 @@ export async function rtspDescribe(ip, port, path, user = '', pass = '', timeout
     let r = await conn.request('DESCRIBE', url);
     let realm = null;
     if (r.status === 401 && r.headers['www-authenticate']) {
-      const a = parseAuthHeader(r.headers['www-authenticate']);
-      realm = a.realm || null;
-      const auth = a.scheme === 'digest'
-        ? `Digest username="${user}", realm="${a.realm}", nonce="${a.nonce}", uri="${url}", response="${digestResponse({ user, pass, realm: a.realm, nonce: a.nonce, method: 'DESCRIBE', uri: url })}"`
-        : `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
-      r = await conn.request('DESCRIBE', url, { Authorization: auth });
+      const challenge = r.headers['www-authenticate'];
+      realm = challenge.split('\n').map(parseAuthHeader).find(x => x.realm)?.realm || null;
+      r = await conn.request('DESCRIBE', url, { Authorization: rtspAuthorization(challenge, { user, pass, method: 'DESCRIBE', uri: url }) });
     }
     return { status: r.status, server: r.headers.server || null, realm, codec: r.status === 200 ? codecFromSdp(r.body) : null };
   } catch (e) {

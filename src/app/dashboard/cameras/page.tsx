@@ -10,6 +10,7 @@ import { useAuth } from '@/store/auth';
 import { Plus, Camera as CamIcon, Trash2, RefreshCw, Edit2, Info, Brain } from 'lucide-react';
 import toast from 'react-hot-toast';
 import LiveCamera from '@/components/cameras/LiveCamera';
+import { CAMERA_COLUMNS } from '@/lib/camera-columns';
 
 const RTSP_PRESETS: Record<string, (channel: number) => string> = {
   hikvision: (ch) => `/Streaming/Channels/${ch}01`,
@@ -78,7 +79,7 @@ export default function CamerasPage() {
 
   const loadCameras = async () => {
     const sb = createClient();
-    const { data } = await sb.from('cameras').select('*').eq('mall_id', mall?.id).order('created_at');
+    const { data } = await sb.from('cameras').select(CAMERA_COLUMNS).eq('mall_id', mall?.id).order('created_at');
     setCameras(data || []);
   };
 

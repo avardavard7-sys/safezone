@@ -7,8 +7,9 @@ import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/store/auth';
 import LiveCamera from '@/components/cameras/LiveCamera';
 import CameraViewer from '@/components/cameras/CameraViewer';
-import { Grid, LayoutGrid, Square, Maximize2, RefreshCw, Camera as CamIcon } from 'lucide-react';
+import { Grid, LayoutGrid, Square, Maximize2, RefreshCw, Camera as CamIcon, ChevronLeft, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { CAMERA_COLUMNS } from '@/lib/camera-columns';
 
 type GridSize = 1 | 4 | 9 | 16;
 
@@ -16,6 +17,7 @@ export default function MonitoringPage() {
   const { mall } = useAuth();
   const [cameras, setCameras] = useState<any[]>([]);
   const [gridSize, setGridSize] = useState<GridSize>(4);
+  const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [selectedCamera, setSelectedCamera] = useState<any | null>(null);
 
@@ -26,7 +28,7 @@ export default function MonitoringPage() {
   const loadCameras = async () => {
     setLoading(true);
     const sb = createClient();
-    const { data } = await sb.from('cameras').select('*').eq('mall_id', mall?.id).order('created_at');
+    const { data } = await sb.from('cameras').select(CAMERA_COLUMNS).eq('mall_id', mall?.id).order('created_at');
     setCameras(data || []);
     setLoading(false);
   };
@@ -38,7 +40,9 @@ export default function MonitoringPage() {
     16: 'grid-cols-2 md:grid-cols-4',
   };
 
-  const visibleCameras = cameras.slice(0, gridSize);
+  const pages = Math.max(1, Math.ceil(cameras.length / gridSize));
+  const current = Math.min(page, pages - 1);
+  const visibleCameras = cameras.slice(current * gridSize, current * gridSize + gridSize);
 
   return (
     <DashboardLayout>
@@ -56,13 +60,24 @@ export default function MonitoringPage() {
           ].map(g => (
             <button
               key={g.size}
-              onClick={() => setGridSize(g.size)}
+              onClick={() => { setGridSize(g.size); setPage(0); }}
               className={cn('px-4 py-2 rounded-xl text-sm font-medium transition-all flex items-center gap-2', gridSize === g.size ? 'bg-primary text-white' : 'bg-surface-200 text-slate-400 hover:bg-surface-300')}
             >
               <g.icon size={16} />
               {g.label}
             </button>
           ))}
+          {pages > 1 && (
+            <div className="flex items-center gap-1" data-testid="monitoring-pages">
+              <button aria-label="Предыдущие камеры" disabled={current === 0} onClick={() => setPage(current - 1)}
+                className="px-2 py-2 rounded-xl bg-surface-200 text-slate-300 hover:bg-surface-300 disabled:opacity-40"><ChevronLeft size={16} /></button>
+              <span className="px-2 text-sm text-slate-300 tabular-nums">
+                {current * gridSize + 1}–{Math.min(cameras.length, (current + 1) * gridSize)} из {cameras.length}
+              </span>
+              <button aria-label="Следующие камеры" disabled={current >= pages - 1} onClick={() => setPage(current + 1)}
+                className="px-2 py-2 rounded-xl bg-surface-200 text-slate-300 hover:bg-surface-300 disabled:opacity-40"><ChevronRight size={16} /></button>
+            </div>
+          )}
           <Button variant="ghost" onClick={loadCameras}><RefreshCw size={16} />Обновить</Button>
         </div>
       </div>

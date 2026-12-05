@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import sharp from 'sharp';
 import { spawn } from 'child_process';
 import net from 'net';
 import dns from 'dns';
@@ -23,6 +24,7 @@ import { buildConfig, diffConfig, SCHEMA, uiSchema } from './settings.js';
 import { ensureSession, heartbeat, platformString, statePath } from './pairing.js';
 import { ComplianceSchedule } from './compliance.js';
 import { loadKey, MediaSync, internalReadUrl, localLiveSession } from './media.js';
+import { LivePlan, pickEncoder, transcodeCommand } from './livecodec.js';
 import { LineCounter } from './counter.js';
 import { FrameStream } from './stream.js';
 import { planAnalyzers, tracksPayload, Throttle, watchedFromPresence } from './live.js';
@@ -46,7 +48,7 @@ if (!globalThis.WebSocket) {
   globalThis.WebSocket = WebSocket;
 }
 
-const BRIDGE_VERSION = 'v7.21';
+const BRIDGE_VERSION = 'v7.24';
 
 const {
   SUPABASE_URL, SUPABASE_SERVICE_KEY, SUPABASE_ANON_KEY, PAIRING_CODE,
@@ -549,6 +551,24 @@ if (MEDIA.enabled) {
   try { MEDIA.key = loadKey(process.env.MEDIA_JWT_PRIVATE_KEY || process.env.MEDIA_JWT_PUBLIC_KEY); } catch (e) { MEDIA.keyError = e.message; }
 }
 const mediaSync = MEDIA.enabled ? new MediaSync({ apiBase: MEDIA.api, log: m => log(m) }) : null;
+// камеры H.265 браузер вживую не показывает: для них отдельный путь LIVE (второй поток или перекодировка)
+const livePlan = MEDIA.enabled ? new LivePlan() : null;
+let liveEncoder = null;
+let liveMap = new Map();
+let livePlanning = null;
+if (MEDIA.enabled && process.env.LIVE_TRANSCODE !== '0') {
+  pickEncoder(FFMPEG).then(enc => {
+    liveEncoder = enc;
+    log(enc ? `LIVE: камеры H.265 будут перекодироваться в H.264 (${enc.name})` : 'LIVE: перекодировщик H.264 не найден — камеры H.265 покажутся в LIVE, только если их второй поток H.264');
+  }).catch(() => {});
+}
+function refreshLivePlan(cams) {
+  if (!livePlan || livePlanning) return;
+  livePlanning = livePlan.plan(cams, { canTranscode: !!liveEncoder })
+    .then(m => { liveMap = m; })
+    .catch(e => log(`LIVE: проверка кодеков не удалась: ${e.message}`))
+    .finally(() => { livePlanning = null; });
+}
 let mediaSyncSig = '';
 let mediaSyncAt = 0;
 let mediaSyncFailed = false;
@@ -559,10 +579,12 @@ function cameraUrl(cam) {
 
 async function syncMedia(cams) {
   if (!mediaSync) return;
-  const sig = cams.map(c => `${c.id}=${buildRtspUrl(c)}`).sort().join('|');
+  refreshLivePlan(cams);
+  const sig = cams.map(c => `${c.id}=${buildRtspUrl(c)}=${liveMap.get(c.id)?.kind || ''}`).sort().join('|') + `|${liveEncoder?.name || ''}`;
   if (sig === mediaSyncSig && Date.now() - mediaSyncAt < 60_000) return;
   try {
-    await mediaSync.sync(cams, buildRtspUrl);
+    const tx = liveEncoder ? src => transcodeCommand({ ffmpeg: FFMPEG, encoder: liveEncoder, src, secret: MEDIA.secret }) : null;
+    await mediaSync.sync(cams, buildRtspUrl, liveMap, tx);
     mediaSyncSig = sig;
     mediaSyncAt = Date.now();
     if (mediaSyncFailed) log('LIVE: связь с MediaMTX восстановлена');
@@ -1295,6 +1317,20 @@ async function sendZoneAlert(cam, za, jpegBuffer) {
   else log(`  ✅ Зонная тревога записана: ${za.type} (облако не вызывалось, $0)`);
 }
 
+const CAMERA_COLUMNS = 'id,mall_id,zone_id,name,ip_address,port,username,password,rtsp_path,status,floor,is_active,last_frame_at,created_at,zone_name,ai_enabled,ai_interval_sec,last_ai_check_at,position_x,position_y,updated_at,enabled_scenarios,face_check';
+
+/** Кадр для панели: уменьшенный, чтобы 40 камер не гоняли через базу полные кадры по полмегабайта. */
+async function previewFrame(jpeg) {
+  try {
+    return await sharp(jpeg).resize({ width: 960, withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+  } catch {
+    return jpeg;
+  }
+}
+
+const shortError = m => String(m ?? '').slice(0, 500);
+const SNAPSHOT_PARALLEL = Math.max(1, Math.min(32, parseInt(process.env.SNAPSHOT_PARALLEL || '6', 10) || 6));
+
 async function processCamera(cam) {
   const url = cameraUrl(cam);
   let jpegBuffer;
@@ -1329,7 +1365,7 @@ async function processCamera(cam) {
     }
   }
 
-  const base64 = jpegBuffer.toString('base64');
+  const base64 = (await previewFrame(jpegBuffer)).toString('base64');
   const { error: camUpdErr } = await sb.from('cameras').update({
     last_frame_base64: base64,
     last_frame_at: new Date().toISOString(),
@@ -1923,7 +1959,7 @@ async function sendHeartbeat() {
       zones: zoneEngine ? zoneEngine.rules.length : 0,
       counting: [...counting.values()].map(c => ({ name: c.name, count: c.count, overlay: c.overlay, frames: c.stream.frames, dropped: c.stream.dropped, events: c.events })),
       watched: watched.size,
-      last_error: runtime.lastError,
+      last_error: shortError(runtime.lastError) || null,
     });
     applyBridgePayload(payload);
     accessGate.onHeartbeat(payload);
@@ -1958,10 +1994,11 @@ async function loopOnce() {
   }
   await loadSettings();
   if (commandRunner) commandRunner.tick().catch(e => log(`команды: ${e.message}`));
-  let q = sb.from('cameras').select('*').eq('is_active', true);
+  // без last_frame_base64: при 40+ камерах кадры весят десятки мегабайт, и запрос каждые 30 секунд падал
+  let q = sb.from('cameras').select(CAMERA_COLUMNS).eq('is_active', true);
   if (mallId) q = q.eq('mall_id', mallId);
   const { data: cams, error } = await q;
-  if (error) { runtime.lastError = error.message; log(`DB error: ${error.message}`); return; }
+  if (error) { runtime.lastError = shortError(error.message); log(`DB error: ${shortError(error.message)}`); return; }
   const allowedCams = bridgeToken ? accessGate.limitCameras(cams || []) : (cams || []);
   if (cams && allowedCams.length < cams.length && runtime.camLimitLogged !== allowedCams.length) {
     log(`Лимит доступа: обрабатываю ${allowedCams.length} камер из ${cams.length}`);
@@ -1973,7 +2010,13 @@ async function loopOnce() {
   runtime.lastError = null;
   if (!allowedCams.length) { log('No active cameras'); return; }
 
-  await Promise.allSettled(allowedCams.map(cam => processCamera(cam)));
+  // камеры проверяются группами: 40+ полных кадров H.265 разом слабый компьютер не успевает,
+  // и часть камер падала по таймауту в «офлайн», хотя работала
+  const queue = [...allowedCams];
+  const workers = Array.from({ length: Math.min(SNAPSHOT_PARALLEL, queue.length) }, async () => {
+    while (queue.length) await processCamera(queue.shift()).catch(e => log(`  ⚠️ ${e.message}`));
+  });
+  await Promise.allSettled(workers);
 }
 
 const loop = singleFlight(loopOnce, {
@@ -1981,7 +2024,7 @@ const loop = singleFlight(loopOnce, {
     runtime.skippedCycles = (runtime.skippedCycles || 0) + 1;
     if (n === 1) log('⏳ предыдущий проход ещё идёт — новый запуск пропущен');
   },
-  onError: (e) => { runtime.lastError = e.message; log(`Ошибка прохода: ${e.message}`); },
+  onError: (e) => { runtime.lastError = shortError(e.message); log(`Ошибка прохода: ${shortError(e.message)}`); },
 });
 
 function printBanner() {
@@ -2056,7 +2099,7 @@ function announceStart() {
         password: b.password || b.pass || '', rtsp_path: b.path || b.rtsp_path,
         channel: b.channel || 1, vendor: b.vendor,
       }),
-      liveSession: (cameraId) => localLiveSession({ media: MEDIA, cameras: lastCams, cameraId, access: runtime.access }),
+      liveSession: (cameraId) => localLiveSession({ media: MEDIA, cameras: lastCams, cameraId, access: runtime.access, live: liveMap }),
       getStatus: () => ({
         local_live: Boolean(MEDIA.enabled && MEDIA.whep && MEDIA.key && MEDIA.key.privateKey),
         paired: !!bridgeToken,
