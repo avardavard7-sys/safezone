@@ -24,6 +24,7 @@ import { buildConfig, diffConfig, SCHEMA, uiSchema } from './settings.js';
 import { ensureSession, heartbeat, platformString, statePath } from './pairing.js';
 import { ComplianceSchedule } from './compliance.js';
 import { loadKey, MediaSync, internalReadUrl, localLiveSession } from './media.js';
+import { LivePlan, pickEncoder, transcodeCommand } from './livecodec.js';
 import { LineCounter } from './counter.js';
 import { FrameStream } from './stream.js';
 import { planAnalyzers, tracksPayload, Throttle, watchedFromPresence } from './live.js';
@@ -47,7 +48,7 @@ if (!globalThis.WebSocket) {
   globalThis.WebSocket = WebSocket;
 }
 
-const BRIDGE_VERSION = 'v7.23';
+const BRIDGE_VERSION = 'v7.24';
 
 const {
   SUPABASE_URL, SUPABASE_SERVICE_KEY, SUPABASE_ANON_KEY, PAIRING_CODE,
@@ -550,6 +551,24 @@ if (MEDIA.enabled) {
   try { MEDIA.key = loadKey(process.env.MEDIA_JWT_PRIVATE_KEY || process.env.MEDIA_JWT_PUBLIC_KEY); } catch (e) { MEDIA.keyError = e.message; }
 }
 const mediaSync = MEDIA.enabled ? new MediaSync({ apiBase: MEDIA.api, log: m => log(m) }) : null;
+// камеры H.265 браузер вживую не показывает: для них отдельный путь LIVE (второй поток или перекодировка)
+const livePlan = MEDIA.enabled ? new LivePlan() : null;
+let liveEncoder = null;
+let liveMap = new Map();
+let livePlanning = null;
+if (MEDIA.enabled && process.env.LIVE_TRANSCODE !== '0') {
+  pickEncoder(FFMPEG).then(enc => {
+    liveEncoder = enc;
+    log(enc ? `LIVE: камеры H.265 будут перекодироваться в H.264 (${enc.name})` : 'LIVE: перекодировщик H.264 не найден — камеры H.265 покажутся в LIVE, только если их второй поток H.264');
+  }).catch(() => {});
+}
+function refreshLivePlan(cams) {
+  if (!livePlan || livePlanning) return;
+  livePlanning = livePlan.plan(cams, { canTranscode: !!liveEncoder })
+    .then(m => { liveMap = m; })
+    .catch(e => log(`LIVE: проверка кодеков не удалась: ${e.message}`))
+    .finally(() => { livePlanning = null; });
+}
 let mediaSyncSig = '';
 let mediaSyncAt = 0;
 let mediaSyncFailed = false;
@@ -560,10 +579,12 @@ function cameraUrl(cam) {
 
 async function syncMedia(cams) {
   if (!mediaSync) return;
-  const sig = cams.map(c => `${c.id}=${buildRtspUrl(c)}`).sort().join('|');
+  refreshLivePlan(cams);
+  const sig = cams.map(c => `${c.id}=${buildRtspUrl(c)}=${liveMap.get(c.id)?.kind || ''}`).sort().join('|') + `|${liveEncoder?.name || ''}`;
   if (sig === mediaSyncSig && Date.now() - mediaSyncAt < 60_000) return;
   try {
-    await mediaSync.sync(cams, buildRtspUrl);
+    const tx = liveEncoder ? src => transcodeCommand({ ffmpeg: FFMPEG, encoder: liveEncoder, src, secret: MEDIA.secret }) : null;
+    await mediaSync.sync(cams, buildRtspUrl, liveMap, tx);
     mediaSyncSig = sig;
     mediaSyncAt = Date.now();
     if (mediaSyncFailed) log('LIVE: связь с MediaMTX восстановлена');
@@ -2078,7 +2099,7 @@ function announceStart() {
         password: b.password || b.pass || '', rtsp_path: b.path || b.rtsp_path,
         channel: b.channel || 1, vendor: b.vendor,
       }),
-      liveSession: (cameraId) => localLiveSession({ media: MEDIA, cameras: lastCams, cameraId, access: runtime.access }),
+      liveSession: (cameraId) => localLiveSession({ media: MEDIA, cameras: lastCams, cameraId, access: runtime.access, live: liveMap }),
       getStatus: () => ({
         local_live: Boolean(MEDIA.enabled && MEDIA.whep && MEDIA.key && MEDIA.key.privateKey),
         paired: !!bridgeToken,
