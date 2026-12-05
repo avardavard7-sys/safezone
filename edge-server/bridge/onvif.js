@@ -163,9 +163,37 @@ export async function sweepSubnet(subnetPrefix, { ports = ONVIF_PORTS, paths = S
 
 // ──────────────── Данные камеры и RTSP-адрес ────────────────
 
+// Часы регистратора. Вход по ONVIF подписан временем, и регистратор отклоняет подпись, если его часы
+// расходятся с компьютером: верный пароль выглядит как неверный. Поэтому подписываем временем регистратора
+const clocks = new Map();
+
+export function parseDeviceUtc(xml) {
+  const blk = /<(?:[A-Za-z0-9_.-]+:)?UTCDateTime\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?UTCDateTime>/.exec(xml || '')?.[0];
+  if (!blk) return null;
+  const n = t => Number(pickTag(blk, t));
+  const ms = Date.UTC(n('Year'), n('Month') - 1, n('Day'), n('Hour'), n('Minute'), n('Second'));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+async function signedHeader(serviceUrl, user, pass) {
+  let c = clocks.get(serviceUrl);
+  if (!c || Date.now() - c.at > 10 * 60000) {
+    let offset = 0;
+    try {
+      const t0 = Date.now();
+      const r = await soapCall(serviceUrl, '<tds:GetSystemDateAndTime/>', null, 3000);
+      const dev = parseDeviceUtc(r.text);
+      if (dev) offset = dev - Math.round((t0 + Date.now()) / 2);
+    } catch {}
+    c = { offset, at: Date.now() };
+    clocks.set(serviceUrl, c);
+  }
+  return wsSecurityHeader(user, pass, null, new Date(Date.now() + c.offset).toISOString().replace(/\.\d+Z$/, 'Z'));
+}
+
 /** Информация об устройстве (нужны логин/пароль) */
 export async function getDeviceInfo(serviceUrl, user, pass) {
-  const r = await soapCall(serviceUrl, '<tds:GetDeviceInformation/>', wsSecurityHeader(user, pass));
+  const r = await soapCall(serviceUrl, '<tds:GetDeviceInformation/>', await signedHeader(serviceUrl, user, pass));
   if (/NotAuthorized|Sender not Authorized|authentication/i.test(r.text)) throw new Error('неверный логин или пароль');
   return {
     manufacturer: pickTag(r.text, 'Manufacturer'),
@@ -178,7 +206,7 @@ export async function getDeviceInfo(serviceUrl, user, pass) {
 /** Адрес медиа-сервиса (может отличаться от device_service) */
 export async function getMediaServiceUrl(serviceUrl, user, pass) {
   try {
-    const r = await soapCall(serviceUrl, '<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>', wsSecurityHeader(user, pass));
+    const r = await soapCall(serviceUrl, '<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>', await signedHeader(serviceUrl, user, pass));
     const media = /<(?:[A-Za-z0-9_.-]+:)?Media\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?Media>/.exec(r.text);
     const xaddr = media && pickTag(media[0], 'XAddr');
     if (xaddr) return xaddr;
@@ -192,7 +220,7 @@ export async function getMediaServiceUrl(serviceUrl, user, pass) {
  */
 export async function getStreamProfiles(serviceUrl, user, pass) {
   const mediaUrl = await getMediaServiceUrl(serviceUrl, user, pass);
-  const pr = await soapCall(mediaUrl, '<trt:GetProfiles/>', wsSecurityHeader(user, pass));
+  const pr = await soapCall(mediaUrl, '<trt:GetProfiles/>', await signedHeader(serviceUrl, user, pass));
   if (/NotAuthorized|Sender not Authorized/i.test(pr.text)) throw new Error('неверный логин или пароль');
 
   const tokens = pickProfileTokens(pr.text);
@@ -208,13 +236,13 @@ export async function getStreamProfiles(serviceUrl, user, pass) {
     try {
       const sr = await soapCall(mediaUrl,
         `<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetStreamUri>`,
-        wsSecurityHeader(user, pass));
+        await signedHeader(serviceUrl, user, pass));
       rtsp = pickTag(sr.text, 'Uri');
     } catch {}
     try {
       const nr = await soapCall(mediaUrl,
         `<trt:GetSnapshotUri><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetSnapshotUri>`,
-        wsSecurityHeader(user, pass));
+        await signedHeader(serviceUrl, user, pass));
       snapshot = pickTag(nr.text, 'Uri');
     } catch {}
 
