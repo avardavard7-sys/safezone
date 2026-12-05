@@ -47,7 +47,7 @@ if (!globalThis.WebSocket) {
   globalThis.WebSocket = WebSocket;
 }
 
-const BRIDGE_VERSION = 'v7.22';
+const BRIDGE_VERSION = 'v7.23';
 
 const {
   SUPABASE_URL, SUPABASE_SERVICE_KEY, SUPABASE_ANON_KEY, PAIRING_CODE,
@@ -1308,6 +1308,7 @@ async function previewFrame(jpeg) {
 }
 
 const shortError = m => String(m ?? '').slice(0, 500);
+const SNAPSHOT_PARALLEL = Math.max(1, Math.min(32, parseInt(process.env.SNAPSHOT_PARALLEL || '6', 10) || 6));
 
 async function processCamera(cam) {
   const url = cameraUrl(cam);
@@ -1988,7 +1989,13 @@ async function loopOnce() {
   runtime.lastError = null;
   if (!allowedCams.length) { log('No active cameras'); return; }
 
-  await Promise.allSettled(allowedCams.map(cam => processCamera(cam)));
+  // камеры проверяются группами: 40+ полных кадров H.265 разом слабый компьютер не успевает,
+  // и часть камер падала по таймауту в «офлайн», хотя работала
+  const queue = [...allowedCams];
+  const workers = Array.from({ length: Math.min(SNAPSHOT_PARALLEL, queue.length) }, async () => {
+    while (queue.length) await processCamera(queue.shift()).catch(e => log(`  ⚠️ ${e.message}`));
+  });
+  await Promise.allSettled(workers);
 }
 
 const loop = singleFlight(loopOnce, {

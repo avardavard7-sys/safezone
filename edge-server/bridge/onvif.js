@@ -31,6 +31,12 @@ export function wsSecurityHeader(user, pass, nonceB64 = null, created = null) {
   return `<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>${esc(user)}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonce.toString('base64')}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${ts}</Created></UsernameToken></Security></s:Header>`;
 }
 
+// адрес из ответа ONVIF приходит экранированным для XML: &amp; вместо &
+export function unescapeXml(s) {
+  if (s == null) return s;
+  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -237,20 +243,20 @@ export async function getStreamProfiles(serviceUrl, user, pass) {
       const sr = await soapCall(mediaUrl,
         `<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetStreamUri>`,
         await signedHeader(serviceUrl, user, pass));
-      rtsp = pickTag(sr.text, 'Uri');
+      rtsp = unescapeXml(pickTag(sr.text, 'Uri'));
     } catch {}
     try {
       const nr = await soapCall(mediaUrl,
         `<trt:GetSnapshotUri><trt:ProfileToken>${esc(token)}</trt:ProfileToken></trt:GetSnapshotUri>`,
         await signedHeader(serviceUrl, user, pass));
-      snapshot = pickTag(nr.text, 'Uri');
+      snapshot = unescapeXml(pickTag(nr.text, 'Uri'));
     } catch {}
 
     out.push({
       token,
       name: pickTag(blk, 'Name') || token,
       resolution: w && h ? `${w}x${h}` : null,
-      encoding: pickTag(blk, 'Encoding'),
+      encoding: pickTag(/<(?:[A-Za-z0-9_.-]+:)?VideoEncoderConfiguration\b[\s\S]*?<\/(?:[A-Za-z0-9_.-]+:)?VideoEncoderConfiguration>/.exec(blk)?.[0] || blk, 'Encoding'),
       rtsp,
       snapshot,
     });
